@@ -1,0 +1,6 @@
+{
+  "name": "Nagarik Badapatra — Kathmandu Ward Citizen Charter",
+  "description": "Fast, bilingual, citizen-friendly guide to all 62 Kathmandu Metropolitan City Ward Office services, required documents, fees, timelines, and interactive AI assistance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
