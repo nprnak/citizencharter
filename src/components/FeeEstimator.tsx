@@ -4,12 +4,17 @@ import { CHARTER_SERVICES, CharterService } from '../data/charterServices';
 
 interface FeeEstimatorProps {
   lang: 'en' | 'ne';
+  services?: CharterService[];
   onSelectService: (service: CharterService) => void;
 }
 
 type EstimatorTab = 'char-killa' | 'valuation' | 'vital' | 'utilities' | 'residence';
 
-export const FeeEstimator: React.FC<FeeEstimatorProps> = ({ lang, onSelectService }) => {
+export const FeeEstimator: React.FC<FeeEstimatorProps> = ({
+  lang,
+  services = CHARTER_SERVICES,
+  onSelectService,
+}) => {
   const [tab, setTab] = useState<EstimatorTab>('char-killa');
   const [charKillaIdx, setCharKillaIdx] = useState(0);
   const [valuationValue, setValuationValue] = useState('5000000');
@@ -18,7 +23,7 @@ export const FeeEstimator: React.FC<FeeEstimatorProps> = ({ lang, onSelectServic
   const [residenceType, setResidenceType] = useState<'student' | 'nepali' | 'foreigner'>('student');
 
   const openSN = (sn: number) => {
-    const found = CHARTER_SERVICES.find((s) => s.sn === sn);
+    const found = services.find((s) => s.sn === sn) || CHARTER_SERVICES.find((s) => s.sn === sn);
     if (found) onSelectService(found);
   };
 

@@ -4,7 +4,21 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
-import { CHARTER_SERVICES, CATEGORIES } from './src/data/charterServices.ts';
+import { listServices } from './src/db/charterRepository.ts';
+import { ensureSeededOnRequest } from './src/db/seed.ts';
+import { requireAuth, requireAdmin } from './src/middleware/auth.ts';
+import {
+  getPublicServices,
+  getPublicServiceDetail,
+  getCurrentAdminProfile,
+  getAdminDashboardData,
+  createAdminService,
+  updateAdminService,
+  deleteAdminService,
+  runAdminSeedReset,
+  updateAdminUserRole,
+  exportLaravelSeeder,
+} from './src/controllers/charterController.ts';
 
 dotenv.config();
 
@@ -28,82 +42,58 @@ function getAiClient(): GoogleGenAI | null {
   });
 }
 
-// Compact charter knowledge base sent as grounding context to Gemini
-const CHARTER_CONTEXT_TEXT = CHARTER_SERVICES.map((s) => {
-  return [
-    `S.N. ${s.sn}: ${s.titleNe} (${s.titleEn})`,
-    `Category: ${s.category}`,
-    `Documents (NE): ${s.documentsNe.join('; ')}`,
-    `Documents (EN): ${s.documentsEn.join('; ')}`,
-    `Fee: ${s.feeNe} | ${s.feeEn}`,
-    `Time: ${s.timeNe} | ${s.timeEn}`,
-    `Officer: ${s.officerNe} (${s.officerEn})`,
-    s.onlinePortalUrl ? `Online Portal: ${s.onlinePortalUrl}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-}).join('\n---\n');
+async function getGroundedCharterServices() {
+  let services = await listServices(false);
+  if (services.length === 0) {
+    await ensureSeededOnRequest();
+    services = await listServices(false);
+  }
+  return services;
+}
+
+function formatCharterContext(services: Awaited<ReturnType<typeof listServices>>): string {
+  return services
+    .map((s) =>
+      [
+        `S.N. ${s.sn}: ${s.titleNe} (${s.titleEn})`,
+        `Category: ${s.category}`,
+        `Documents (NE): ${s.documentsNe.join('; ')}`,
+        `Documents (EN): ${s.documentsEn.join('; ')}`,
+        `Fee: ${s.feeNe} | ${s.feeEn}`,
+        `Time: ${s.timeNe} | ${s.timeEn}`,
+        `Officer: ${s.officerNe} (${s.officerEn})`,
+        s.onlinePortalUrl ? `Online Portal: ${s.onlinePortalUrl}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    )
+    .join('\n---\n');
+}
 
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '1mb' }));
 
-  // Serve public assets in both dev and production (e.g. original PDF charter)
   const publicDir = path.resolve(__dirname, 'public');
   if (fs.existsSync(publicDir)) {
     app.use(express.static(publicDir));
   }
 
-  // REST API: List & filter services
-  app.get('/api/services', (req, res) => {
-    const q = String(req.query.q || '').trim().toLowerCase();
-    const category = String(req.query.category || 'all');
-    const freeOnly = req.query.freeOnly === 'true';
+  // Public Citizen Charter REST API (Cloud SQL PostgreSQL + Drizzle)
+  app.get('/api/services', getPublicServices);
+  app.get('/api/services/:sn', getPublicServiceDetail);
 
-    const filtered = CHARTER_SERVICES.filter((service) => {
-      if (category !== 'all' && service.category !== category) return false;
-      if (freeOnly && !service.isFree) return false;
-      if (!q) return true;
+  // Authenticated Admin Profile & RBAC Routes (Firebase Auth + Cloud SQL)
+  app.get('/api/admin/me', requireAuth, getCurrentAdminProfile);
+  app.get('/api/admin/dashboard', requireAdmin, getAdminDashboardData);
+  app.post('/api/admin/services', requireAdmin, createAdminService);
+  app.put('/api/admin/services/:sn', requireAdmin, updateAdminService);
+  app.delete('/api/admin/services/:sn', requireAdmin, deleteAdminService);
+  app.post('/api/admin/seed', requireAdmin, runAdminSeedReset);
+  app.patch('/api/admin/users/:id/role', requireAdmin, updateAdminUserRole);
+  app.get('/api/admin/export/laravel', requireAdmin, exportLaravelSeeder);
 
-      const haystack = [
-        String(service.sn),
-        service.titleNe,
-        service.titleEn,
-        service.summaryNe,
-        service.summaryEn,
-        service.feeNe,
-        service.feeEn,
-        service.officerNe,
-        service.officerEn,
-        ...service.documentsNe,
-        ...service.documentsEn,
-        ...service.keywords,
-      ]
-        .join(' ')
-        .toLowerCase();
-
-      return haystack.includes(q);
-    });
-
-    res.json({
-      total: filtered.length,
-      categories: CATEGORIES,
-      services: filtered,
-    });
-  });
-
-  // REST API: Single service detail
-  app.get('/api/services/:sn', (req, res) => {
-    const sn = Number(req.params.sn);
-    const service = CHARTER_SERVICES.find((s) => s.sn === sn);
-    if (!service) {
-      res.status(404).json({ error: 'Service not found' });
-      return;
-    }
-    res.json(service);
-  });
-
-  // REST API: Friendly AI Citizen Charter Assistant
+  // Friendly AI Citizen Charter Assistant (grounded live from Cloud SQL)
   app.post('/api/ask', async (req, res) => {
     const question = String(req.body?.question || '').trim();
     const lang = req.body?.lang === 'ne' ? 'ne' : 'en';
@@ -117,12 +107,15 @@ async function startServer() {
     if (!ai) {
       res.status(503).json({
         error:
-          'The AI Assistant is currently unavailable because GEMINI_API_KEY is not configured. You can still use instant search and browse all 62 services below.',
+          'The AI Assistant is currently unavailable because GEMINI_API_KEY is not configured. You can still use instant search and browse all services below.',
       });
       return;
     }
 
     try {
+      const liveServices = await getGroundedCharterServices();
+      const charterContext = formatCharterContext(liveServices);
+
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: `Citizen Question (UI Language preference: ${lang === 'ne' ? 'Nepali' : 'English'}):\n${question}`,
@@ -136,11 +129,11 @@ Rules:
    - If the user writes in Romanized Nepali (e.g., "janma darta garna k chahincha?"), answer warmly in easy Nepali or bilingual Nepali+English so it is effortless to understand.
    - If the user writes in English, answer in clear, friendly English (and mention key Nepali terms like "Lalpurja", "Sanakhat", "Naksa Pass", or "public.donidcr.gov.np" where helpful).
 3. Keep the main "answer" concise, structured, and encouraging (mention exact fee, processing time, responsible officer, and key documents).
-4. Populate "matchedServiceSNs" with the exact S.N. integers (1 to 63, noting 59 does not exist) of the 1 to 3 most relevant services from the charter.
+4. Populate "matchedServiceSNs" with the exact S.N. integers of the 1 to 3 most relevant services from the charter.
 5. Add one practical, friendly "followUpTip" (e.g., bringing current fiscal year tax receipts, taking an online token first, or bringing guardians for Sanakhat).
 
 OFFICIAL CITIZEN CHARTER DATA:
-${CHARTER_CONTEXT_TEXT}`,
+${charterContext}`,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -169,7 +162,7 @@ ${CHARTER_CONTEXT_TEXT}`,
       const matchedSNs: number[] = Array.isArray(parsed.matchedServiceSNs)
         ? parsed.matchedServiceSNs.filter((n: unknown) => typeof n === 'number')
         : [];
-      const matchedServices = CHARTER_SERVICES.filter((s) => matchedSNs.includes(s.sn));
+      const matchedServices = liveServices.filter((s) => matchedSNs.includes(s.sn));
 
       res.json({
         answer: parsed.answer || '',
